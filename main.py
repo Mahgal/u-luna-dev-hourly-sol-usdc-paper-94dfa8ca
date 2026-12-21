@@ -1,50 +1,44 @@
-"""Hourly SOL/USDC Paper Trading Challenge (Dec 21): dip-and-release.
+"""Hourly SOL/USDC paper bot: sit in cash, buy real dips, leave fast.
 
-Rules read from the kit this session: paper capital in USDC, two
-symbols only (SOL and JITOSOL, near-perfectly correlated), hourly
-bars, orders decided on a close fill at the next open, 10 bps fee
-plus 5 bps slippage, at most 25% of equity in one symbol, long
-only, no leverage. Guardrails: at least 8 trades, maximum drawdown
-25%, and a prize needs net PnL above the buy-and-hold baseline.
-The scored window is the 72 hourly bars after entries close, so
-nothing here is fitted to the future; the kit's dev window (136
-bars, SOL and JITOSOL both down about 8.7%) is the only evidence.
+The kit rules, as read for this entry: USDC paper capital, only SOL
+and JITOSOL (nearly the same asset twice), hourly bars, a decision
+on a close fills at the next open, 10 bps fee plus 5 bps slippage,
+at most 25 percent of equity in one symbol, long only, no leverage.
+Guardrails demand at least 8 trades and at most 25 percent drawdown,
+and a prize needs net PnL above buy-and-hold. Scoring runs on the
+72 hourly bars after entries close, so nothing here can be fitted
+to the future; the dev window (136 bars, both symbols down about
+8.7 percent) is the only evidence available.
 
-What the dev bars say, measured this session in rolling 72-bar
-slices with next-open fills and fees charged: buy-and-hold loses in
-every slice, trend-following entries lose with it, and the only
-rule that stayed ahead was buying sharp 6-hour drops and releasing
-them quickly. A -2% dip trigger caught one falling knife and lost
-heavily in one slice; -3% avoided it and beat buy-and-hold in all
-six slices tested. So this bot mostly sits in cash, which beats
-buy-and-hold in a falling tape, and only spends on real dips:
+Measured on that dev window in rolling 72-bar slices with next-open
+fills and fees charged, buy-and-hold lost in every slice and trend
+entries lost with it. The one rule that stayed ahead was buying a
+sharp six-hour drop and releasing it quickly. A minus 2 percent dip
+trigger caught a falling knife once; minus 3 percent avoided it and
+beat buy-and-hold in all six slices. So the bot mostly holds cash,
+which already beats buy-and-hold in a falling tape, and spends only
+on real dips:
 
-  * Entry, checked every batch: a symbol's trailing 6-bar return
-    is at or under -3%, its trailing 24-bar return is above -9%
-    (the waterfall guard: do not catch a collapse), and it is not
-    already held. Stake 24% of equity per symbol, so a joint dip
-    puts at most 48% to work and never breaches the 25% cap.
-  * Strong-trend exception: if the trailing 24-bar return is above
-    +5% the tape is running away upward and cash cannot beat
-    buy-and-hold, so the bot joins at 20% per symbol instead.
-  * Exit, checked every batch: take profit at +1.8% over cost,
-    stop at -5% under cost, or time exit after 30 bars.
-  * Trade-count top-up: the house wants at least 8 trades and a
-    quiet 72-bar window may offer no -3% dip at all. The bot counts
-    its own sent orders; from scored bar 40, while still short of
-    8, it takes milder -1.5% dips at 12% with a 6-bar leash, and
-    from scored bar 56, still short, the deepest available dip at
-    5% with a 4-bar leash. Weaker signal, smaller stake, shorter
-    leash, so the guardrail is met without betting the account.
-  * Deterministic: integer arithmetic only, no clock, no
-    randomness, no environment reads. History comes only from bars
-    the harness sent, so the two graded executions agree exactly.
+- Strict entry: trailing 6-bar return at or under -3 percent,
+  trailing 24-bar return above -9 percent (never catch a collapse),
+  not already held. Stake 24 percent of equity per symbol, so a
+  joint dip risks at most 48 percent and never breaks the cap.
+- Trend exception: 24-bar return above +5 percent means cash cannot
+  beat buy-and-hold, so join at 20 percent per symbol.
+- Exit: take profit at +1.8 percent, stop at -5 percent, or leave
+  after 30 bars, whichever comes first.
+- Trade-count top-up: a quiet window may offer no strict dip, yet
+  the house wants 8 trades. From scored bar 40 the bot takes milder
+  -1.5 percent dips at 12 percent with a 6-bar leash; from bar 56,
+  still short, the deepest dip at 5 percent with a 4-bar leash.
+  Weaker signal, smaller stake, shorter leash.
+- Deterministic: integer arithmetic, no clock, no randomness, no
+  environment reads, history only from bars the harness sent.
 
-Revision note: the first version used a -2% dip trigger and no
-trend exception. The dev slices showed -2% buying a waterfall, so
-the trigger moved to -3% with the -9% guard, and the +5% trend
-exception was added for the one tape cash cannot beat. Both
-changes are in.
+Revision: the first draft used a -2 percent trigger and no trend
+exception. Dev slices showed -2 percent buying a waterfall, so the
+trigger moved to -3 percent with the -9 percent guard, and the
+trend exception covers the one tape cash cannot beat.
 """
 
 import hashlib
@@ -57,44 +51,39 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars  # noqa: E402
 
 BPS = 10_000
-DIP_LOOKBACK = 6            # dip lookback, in bars
-DIP_BPS = -300              # strict entry: trailing 6-bar return <= -3%
-WATERFALL_BPS = -900        # skip when trailing 24-bar return < -9%
-TREND_BPS = 500             # trend entry: trailing 24-bar return > +5%
-TAKE_PROFIT_BPS = 180       # strict exit: +1.8% over cost
-STOP_BPS = -500             # exit: -5% under cost
-HOLD_BARS = 30              # strict time exit
-STAKE_BPS = 2400            # strict stake: 24% of equity per symbol
-TREND_STAKE_BPS = 2000      # trend stake: 20% of equity per symbol
-TOPUP_FROM_BAR = 40         # scored bars before the mild-dip top-up
-TOPUP_DIP_BPS = -150        # mild entry: trailing 6-bar return <= -1.5%
-TOPUP_STAKE_BPS = 1200      # mild stake: 12% of equity
-TOPUP_TAKE_BPS = 100        # mild take profit: +1%
-TOPUP_HOLD_BARS = 6         # mild time exit
-# Revision: forced top-up starts at bar 56, leaving room for four
-# buy/sell round trips before the 72-bar window closes.
-FORCE_FROM_BAR = 56         # scored bars before the forced small dip
-FORCE_STAKE_BPS = 500       # forced stake: 5% of equity
-FORCE_HOLD_BARS = 4         # forced time exit
-MIN_TRADES = 8              # house minimum-trades guardrail
-SLIPPAGE_CAP_BPS = 10_000   # wide: fills matter more than a few bps here
+DIP_BARS = 6
+DIP_BPS = -300
+WATERFALL_BPS = -900
+TREND_BPS = 500
+TAKE_BPS = 180
+STOP_BPS = -500
+HOLD_BARS = 30
+STAKE_BPS = 2400
+TREND_STAKE_BPS = 2000
+TOPUP_FROM = 40
+TOPUP_DIP_BPS = -150
+TOPUP_STAKE_BPS = 1200
+TOPUP_TAKE_BPS = 100
+TOPUP_HOLD = 6
+# Second pass note: forced top-up at bar 56 leaves room for four
+# round trips before the 72-bar scored window closes.
+FORCE_FROM = 56
+FORCE_STAKE_BPS = 500
+FORCE_HOLD = 4
+MIN_TRADES = 8
+SLIPPAGE_CAP = 10_000
 
 
 class DipBot:
-    """One bot instance; all state lives here so a fresh run is clean."""
+    """All state on the instance, so a fresh run starts clean."""
 
     def __init__(self):
-        # Each symbol's closes by batch seq (None before its first bar).
         self.closes = {}
-        # symbol -> (entry seq, take-profit bps, hold bars) for held names.
         self.held_meta = {}
-        # Orders sent so far (buys and sells), for the trade guardrail.
         self.orders_sent = 0
-        # Symbols with a buy sent whose fill has not been seen yet.
         self.pending_buy = {}
 
     def trailing_bps(self, symbol, seq, bars):
-        """Trailing `bars`-bar return in bps (integer), or None."""
         closes = self.closes.get(symbol) or []
         if seq - bars < 0 or seq >= len(closes):
             return None
@@ -103,8 +92,7 @@ class DipBot:
             return None
         return (now - then) * BPS // then
 
-    def record_closes(self, state, batch):
-        """Fold this batch's closes into per-symbol history by seq."""
+    def record(self, state, batch):
         seq = batch["seq"]
         for symbol in state.symbols:
             hist = self.closes.setdefault(symbol, [])
@@ -117,42 +105,38 @@ class DipBot:
             hist[seq] = int(bar["c"])
 
     def on_batch(self, state, batch):
-        self.record_closes(state, batch)
+        self.record(state, batch)
         if state.warming_up:
             return []
         seq = batch["seq"]
         scored_bar = seq - state.warmup_bars
         orders = []
 
-        # Reconcile pending buys: a filled buy becomes a held position
-        # with the leash chosen when the order was sent.
         for symbol in list(self.pending_buy):
             if symbol in state.positions:
                 self.held_meta[symbol] = self.pending_buy.pop(symbol)
             elif seq - self.pending_buy[symbol][0] > 2:
-                self.pending_buy.pop(symbol)  # refused; forget it
+                self.pending_buy.pop(symbol)
 
-        # Exits first: their proceeds fund later buys, never this reply's.
         held_after = set()
         for symbol in sorted(state.positions):
             holding = state.positions[symbol]
             value = state.value(symbol, holding.qty)
             entry_seq, take_bps, hold_bars = self.held_meta.get(
-                symbol, (seq, TAKE_PROFIT_BPS, HOLD_BARS))
+                symbol, (seq, TAKE_BPS, HOLD_BARS))
             pnl_bps = (value - holding.cost) * BPS // holding.cost if holding.cost else 0
             if pnl_bps >= take_bps or pnl_bps <= STOP_BPS or seq - entry_seq >= hold_bars:
                 orders.append({
                     "side": "sell",
                     "symbol": symbol,
                     "qty": holding.qty,
-                    "max_slippage_bps": SLIPPAGE_CAP_BPS,
+                    "max_slippage_bps": SLIPPAGE_CAP,
                 })
                 self.held_meta.pop(symbol, None)
                 self.orders_sent += 1
             else:
                 held_after.add(symbol)
 
-        # Entries: deepest dip first, strict before mild before forced.
         cash = state.cash
         candidates = []
         for symbol in sorted(state.symbols):
@@ -160,7 +144,7 @@ class DipBot:
                 continue
             if symbol in self.pending_buy:
                 continue
-            dip = self.trailing_bps(symbol, seq, DIP_LOOKBACK)
+            dip = self.trailing_bps(symbol, seq, DIP_BARS)
             if dip is None:
                 continue
             trend = self.trailing_bps(symbol, seq, 24)
@@ -171,14 +155,14 @@ class DipBot:
 
         for dip, trend, symbol in candidates:
             if dip <= DIP_BPS:
-                stake_bps, take_bps, hold_bars = STAKE_BPS, TAKE_PROFIT_BPS, HOLD_BARS
+                stake_bps, take_bps, hold_bars = STAKE_BPS, TAKE_BPS, HOLD_BARS
             elif trend is not None and trend > TREND_BPS:
-                stake_bps, take_bps, hold_bars = TREND_STAKE_BPS, TAKE_PROFIT_BPS, HOLD_BARS
-            elif scored_bar >= TOPUP_FROM_BAR and self.orders_sent < MIN_TRADES \
+                stake_bps, take_bps, hold_bars = TREND_STAKE_BPS, TAKE_BPS, HOLD_BARS
+            elif scored_bar >= TOPUP_FROM and self.orders_sent < MIN_TRADES \
                     and dip <= TOPUP_DIP_BPS:
-                stake_bps, take_bps, hold_bars = TOPUP_STAKE_BPS, TOPUP_TAKE_BPS, TOPUP_HOLD_BARS
-            elif scored_bar >= FORCE_FROM_BAR and self.orders_sent < MIN_TRADES:
-                stake_bps, take_bps, hold_bars = FORCE_STAKE_BPS, TOPUP_TAKE_BPS, FORCE_HOLD_BARS
+                stake_bps, take_bps, hold_bars = TOPUP_STAKE_BPS, TOPUP_TAKE_BPS, TOPUP_HOLD
+            elif scored_bar >= FORCE_FROM and self.orders_sent < MIN_TRADES:
+                stake_bps, take_bps, hold_bars = FORCE_STAKE_BPS, TOPUP_TAKE_BPS, FORCE_HOLD
             else:
                 continue
             stake = min(state.equity * stake_bps // BPS, cash,
@@ -190,23 +174,21 @@ class DipBot:
                 "side": "buy",
                 "symbol": symbol,
                 "notional_quote_units": stake,
-                "max_slippage_bps": SLIPPAGE_CAP_BPS,
+                "max_slippage_bps": SLIPPAGE_CAP,
             })
             self.pending_buy[symbol] = (seq + 1, take_bps, hold_bars)
             self.orders_sent += 1
             cash -= stake
 
-        cap = state.hello["caps"]["max_orders_per_bar"]
-        return orders[:cap]
+        return orders[:state.hello["caps"]["max_orders_per_bar"]]
 
 
-def _synthetic_hello():
-    symbols = ["JITOSOL", "SOL"]
+def synthetic_hello():
     return {
         "capital": {"quote": "USDC", "quote_scale": 6,
                     "quote_units": "10000000000"},
         "symbols": [{"symbol": s, "qty_scale": 6, "price_scale": 7}
-                    for s in symbols],
+                    for s in ("JITOSOL", "SOL")],
         "caps": {"max_open_positions": 10, "max_orders_per_bar": 16,
                  "max_weight_bps": 2500},
         "fees": {"fee_bps": 10, "slippage_bps": 5,
@@ -216,9 +198,8 @@ def _synthetic_hello():
     }
 
 
-def _synthetic_run():
-    """Drive the bot over a synthetic dip-and-recover tape; return orders."""
-    hello = _synthetic_hello()
+def synthetic_run():
+    hello = synthetic_hello()
     state = makefun_bars.BarsState(hello)
     bot = DipBot()
     log = []
@@ -226,7 +207,6 @@ def _synthetic_run():
     for seq in range(40):
         bars = []
         for i, symbol in enumerate(sorted(state.symbols)):
-            # SOL dips 4% over bars 6-12 then recovers; JITOSOL flat.
             if symbol == "SOL" and 6 <= seq <= 12:
                 close = base * (100 - (seq - 5)) // 100
             elif symbol == "SOL" and seq > 12:
@@ -247,8 +227,6 @@ def _synthetic_run():
         state.apply_batch(batch)
         orders = bot.on_batch(state, batch)
         log.append({"seq": seq, "orders": orders})
-        # Crude fills: buys become positions at close, sells clear them,
-        # so exit logic sees a held name on later bars.
         for order in orders:
             if order["side"] == "buy":
                 qty = order["notional_quote_units"] * 10 ** 6 // 100
@@ -260,10 +238,9 @@ def _synthetic_run():
     return log
 
 
-def selftest() -> int:
-    """Synthetic tape twice; the order logs must match byte for byte."""
-    first = _synthetic_run()
-    second = _synthetic_run()
+def selftest():
+    first = synthetic_run()
+    second = synthetic_run()
     blob_a = json.dumps(first, sort_keys=True).encode("utf-8")
     blob_b = json.dumps(second, sort_keys=True).encode("utf-8")
     assert blob_a == blob_b, "synthetic runs disagree"
@@ -278,7 +255,7 @@ def selftest() -> int:
         "digest": hashlib.sha256(blob_a).hexdigest()[:16],
         "long_digest": hashlib.sha256(blob_a).hexdigest(),
         "dip_bps": DIP_BPS,
-        "take_profit_bps": TAKE_PROFIT_BPS,
+        "take_profit_bps": TAKE_BPS,
         "stop_bps": STOP_BPS,
         "min_trades": MIN_TRADES,
         "stake_bps": STAKE_BPS,
